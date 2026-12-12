@@ -9,6 +9,7 @@ import {
   BarChart3,
   Bookmark,
   Calendar,
+  Check,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -35,7 +36,8 @@ import {
   remapQuickCreatePrefsBook,
   type QuickCreatePrefs,
 } from '@/utils/quickCreateDraftBook';
-import { isPlannedWorklog } from '@core/itemActivity';
+import { isPlannedWorklog, resolveDisplayProgress, type LatestEffectiveActivity } from '@core/itemActivity';
+import { displayMentionText } from '@/utils/mentions';
 import { isValidCalendarDate, meetingOccurrences } from '@core/meetingSchedule';
 import { recurringCompletionParts, recurringCompletionTimestamp } from '@/utils/recurringCompletion';
 import { getRecurringTaskOccurrences, isRecurringTaskEnded } from '@core/recurringTasks';
@@ -846,7 +848,11 @@ function itemMatchesContext(w: WorkItem, ignoreStatus = false): boolean {
     const assigneesText = (w.assignments ?? [])
       .map((a) => `${store.getPerson(a.personId).name} ${a.task}`)
       .join(' ');
-    const haystack = `${w.id} ${w.title} ${w.summary} ${w.waitingOn ?? ''} ${w.nextAction ?? ''} ${modInfo.modulePath} ${store.getPerson(w.ownerId).name} ${assigneesText}`.toLowerCase();
+    const latestActivity = store.getItemLatestEffectiveActivity(w, today.value);
+    const latestProgressText = latestActivity
+      ? `${latestActivity.text} ${latestActivity.latestProgress?.text ?? ''}`
+      : '';
+    const haystack = `${w.id} ${w.title} ${w.summary} ${w.waitingOn ?? ''} ${w.nextAction ?? ''} ${displayMentionText(w.nextAction ?? '', store.people)} ${latestProgressText} ${displayMentionText(latestProgressText, store.people)} ${modInfo.modulePath} ${store.getPerson(w.ownerId).name} ${assigneesText}`.toLowerCase();
     if (!haystack.includes(q)) return false;
   }
   return true;
@@ -1280,6 +1286,254 @@ function handleStatusChange(item: WorkItem, event: Event): void {
     select.value = item.status;
   }
   store.updateWorkItemStatus(item.id, nextStatus);
+}
+
+const latestActivityByItemId = computed<Map<string, LatestEffectiveActivity | null>>(() => {
+  const map = new Map<string, LatestEffectiveActivity | null>();
+  for (const item of filteredItems.value) {
+    map.set(item.id, store.getItemLatestEffectiveActivity(item, today.value));
+  }
+  return map;
+});
+
+const reminderByItemId = computed<Map<string, ReturnType<typeof computeReminderInfo>>>(() => {
+  const map = new Map<string, ReturnType<typeof computeReminderInfo>>();
+  for (const item of filteredItems.value) {
+    if (!item.recurrence) map.set(item.id, computeReminderInfo(item));
+  }
+  return map;
+});
+
+const progressByItemId = computed<Map<string, ReturnType<typeof computeProgressInfo>>>(() => {
+  const map = new Map<string, ReturnType<typeof computeProgressInfo>>();
+  for (const item of filteredItems.value) {
+    map.set(item.id, computeProgressInfo(item));
+  }
+  return map;
+});
+
+function computeReminderInfo(item: WorkItem): {
+  hasReminder: boolean;
+  date: string;
+  dateLabel: string;
+  tone: 'danger' | 'warn' | 'accent' | 'slate';
+  actionRaw: string;
+  actionDisplay: string;
+  tooltip: string;
+} {
+  const date = isStrictYmdStr(item.nextFollowUpAt) ? item.nextFollowUpAt.trim().slice(0, 10) : '';
+  const actionRaw = (item.nextAction ?? '').trim();
+  const hasReminder = Boolean(date || actionRaw || item.nextFollowUpAt?.trim());
+  let tone: 'danger' | 'warn' | 'accent' | 'slate' = 'slate';
+  if (date) {
+    if (date < today.value) tone = 'danger';
+    else if (date === today.value) tone = 'warn';
+    else tone = 'accent';
+  }
+  const dateLabel = date || '未设日期';
+  const actionDisplay = actionRaw ? displayMentionText(actionRaw, store.people) : '';
+  const tooltip = hasReminder
+    ? `${dateLabel} · ${actionDisplay || '待补充提醒事项'}`
+    : '点击设置提醒待办';
+  return {
+    hasReminder,
+    date,
+    dateLabel,
+    tone,
+    actionRaw,
+    actionDisplay,
+    tooltip,
+  };
+}
+
+function getReminderInfo(item: WorkItem) {
+  return reminderByItemId.value.get(item.id) ?? computeReminderInfo(item);
+}
+
+function computeProgressInfo(item: WorkItem): {
+  latest: LatestEffectiveActivity | null;
+  dateMmDd: string;
+  staleDays: number | null;
+  staleLabel: string;
+  staleClass: string;
+  text: string;
+  isStatusOnly: boolean;
+  tooltip: string;
+} {
+  const latest = latestActivityByItemId.value.has(item.id)
+    ? latestActivityByItemId.value.get(item.id) ?? null
+    : store.getItemLatestEffectiveActivity(item, today.value);
+  const display = resolveDisplayProgress(latest, { allowStatusFallback: true });
+  const staleDays = isActiveItem(item) ? getStaleDays(item) : null;
+  const staleLabel =
+    staleDays === null ? '' : staleDays === 0 ? '今日已动' : `${staleDays}天未动`;
+  const staleClass =
+    staleDays === null
+      ? ''
+      : staleDays >= 14
+        ? 'stale-danger'
+        : staleDays >= 5
+          ? 'stale-warn'
+          : 'stale-normal';
+  const dateMmDd = display ? display.date.slice(5) : '';
+  const text = display ? (display.text || '状态更新') : '';
+  const tooltipParts: string[] = [];
+  if (display) {
+    const actor = display.actor ? `${display.actor} · ` : '';
+    tooltipParts.push(`${display.date} ${actor}${displayMentionText(text, store.people)}`);
+  }
+  if (latest && display && latest.date !== display.date) {
+    const latestActor = latest.actor ? `${latest.actor} · ` : '';
+    tooltipParts.push(
+      `最近动态 (${latest.date}): ${latestActor}${displayMentionText(latest.text || '状态更新', store.people)}`
+    );
+  }
+  if (staleDays !== null) {
+    tooltipParts.push(staleDays === 0 ? '今日已有推进' : `已 ${staleDays} 天未推进`);
+  }
+  return {
+    latest,
+    dateMmDd,
+    staleDays,
+    staleLabel,
+    staleClass,
+    text,
+    isStatusOnly: Boolean(display?.isStatusOnly),
+    tooltip: tooltipParts.join('\n') || '暂无推进记录',
+  };
+}
+
+function getProgressInfo(item: WorkItem) {
+  return progressByItemId.value.get(item.id) ?? computeProgressInfo(item);
+}
+
+interface ReminderEditDraft {
+  itemId: string;
+  itemTitle: string;
+  workspaceNamespace: string;
+  originalDate: string;
+  originalAction: string;
+  date: string;
+  action: string;
+}
+
+interface ReminderCompleteDraft {
+  itemId: string;
+  itemTitle: string;
+  workspaceNamespace: string;
+  nextFollowUpAt: string;
+  recordProgress: boolean;
+  progressText: string;
+}
+
+const reminderEditDraft = ref<ReminderEditDraft | null>(null);
+const reminderCompleteDraft = ref<ReminderCompleteDraft | null>(null);
+
+function validateReminderMutation(
+  itemId: string,
+  workspaceNamespace: string,
+  closeDraft: () => void,
+  actionVerb: string
+): WorkItem | null {
+  if (store.workspaceReadBlocked || store.workspaceTransitionLabel) {
+    store.pushToast(`当前工作区暂不可写，无法${actionVerb}`, 'warn');
+    return null;
+  }
+  if (store.activeWorkspaceNamespace !== workspaceNamespace) {
+    store.pushToast(`工作区已切换，已取消${actionVerb}`, 'warn');
+    closeDraft();
+    return null;
+  }
+  const current = store.workItems.find((w) => w.id === itemId);
+  if (!current) {
+    store.pushToast(`该事项已被删除，无法${actionVerb}`, 'warn');
+    closeDraft();
+    return null;
+  }
+  return current;
+}
+
+function openReminderEdit(item: WorkItem): void {
+  if (item.recurrence) return;
+  const originalDate = isStrictYmdStr(item.nextFollowUpAt) ? item.nextFollowUpAt.trim().slice(0, 10) : '';
+  const originalAction = item.nextAction ?? '';
+  reminderCompleteDraft.value = null;
+  reminderEditDraft.value = {
+    itemId: item.id,
+    itemTitle: item.title,
+    workspaceNamespace: store.activeWorkspaceNamespace,
+    originalDate,
+    originalAction,
+    date: originalDate,
+    action: originalAction,
+  };
+}
+
+function closeReminderEdit(): void {
+  reminderEditDraft.value = null;
+}
+
+function saveReminderEdit(): void {
+  const draft = reminderEditDraft.value;
+  if (!draft) return;
+  const current = validateReminderMutation(draft.itemId, draft.workspaceNamespace, closeReminderEdit, '保存提醒');
+  if (!current) return;
+  const cleanDate = draft.date.trim();
+  if (cleanDate && !isValidCalendarDate(cleanDate)) {
+    store.pushToast('请选择有效的提醒日期', 'warn');
+    return;
+  }
+  const cleanAction = draft.action.trim();
+  store.updateWorkItem(draft.itemId, {
+    nextFollowUpAt: cleanDate,
+    nextAction: cleanAction,
+  });
+  reminderEditDraft.value = null;
+  store.pushToast(cleanDate || cleanAction ? '已更新提醒待办' : '已清空提醒待办', 'success');
+}
+
+function clearReminderEdit(): void {
+  const draft = reminderEditDraft.value;
+  if (!draft) return;
+  const current = validateReminderMutation(draft.itemId, draft.workspaceNamespace, closeReminderEdit, '清空提醒');
+  if (!current) return;
+  store.updateWorkItem(draft.itemId, {
+    nextFollowUpAt: '',
+    nextAction: '',
+  });
+  reminderEditDraft.value = null;
+  store.pushToast('已清空提醒待办', 'info');
+}
+
+function openReminderComplete(item: WorkItem): void {
+  if (item.recurrence) return;
+  reminderEditDraft.value = null;
+  reminderCompleteDraft.value = {
+    itemId: item.id,
+    itemTitle: item.title,
+    workspaceNamespace: store.activeWorkspaceNamespace,
+    nextFollowUpAt: isStrictYmdStr(item.nextFollowUpAt) ? item.nextFollowUpAt.trim().slice(0, 10) : '',
+    recordProgress: true,
+    progressText: (item.nextAction ?? '').trim() || '已完成跟进待办',
+  };
+}
+
+function closeReminderComplete(): void {
+  reminderCompleteDraft.value = null;
+}
+
+function submitReminderComplete(): void {
+  const draft = reminderCompleteDraft.value;
+  if (!draft) return;
+  const current = validateReminderMutation(draft.itemId, draft.workspaceNamespace, closeReminderComplete, '完成提醒');
+  if (!current) return;
+  const ok = store.completeWorkItemFollowUp(draft.itemId, {
+    recordProgress: draft.recordProgress,
+    progressText: draft.recordProgress ? draft.progressText : '',
+  });
+  if (ok) {
+    reminderCompleteDraft.value = null;
+  }
 }
 
 </script>
@@ -1763,14 +2017,15 @@ function handleStatusChange(item: WorkItem, event: Event): void {
               <th class="col-nowrap">类型</th>
               <th class="col-status">状态 / 周期</th>
               <th class="col-nowrap">负责人 / 分工</th>
+              <th class="col-reminder">提醒待办</th>
+              <th class="col-progress">最近推进 / 停滞</th>
               <th class="col-nowrap">截止时间 / 频率</th>
-              <th class="col-nowrap">停滞天数</th>
               <th class="col-nowrap">投入工时</th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="recurringGroupCount" class="recurring-group-heading">
-              <td colspan="8">
+              <td colspan="9">
                 <button
                   type="button"
                   class="text-btn"
@@ -1799,10 +2054,24 @@ function handleStatusChange(item: WorkItem, event: Event): void {
                 <td><span class="pill accent pill-square">周期任务</span></td>
                 <td class="cell-meta-sm">{{ latestRecurringCompletion(item) ? `最近完成 ${latestRecurringCompletion(item)}` : '暂无完成记录' }}</td>
                 <td>{{ store.getPerson(item.ownerId).name.split(' ')[0] }}</td>
+                <td class="col-reminder text-faint">—</td>
+                <td class="col-progress" :title="getProgressInfo(item).tooltip">
+                  <div v-if="getProgressInfo(item).latest" class="progress-cell-inner">
+                    <div class="progress-meta-line">
+                      <span class="mono progress-date">{{ getProgressInfo(item).dateMmDd }}</span>
+                    </div>
+                    <div
+                      class="progress-text"
+                      :class="{ 'is-status-only': getProgressInfo(item).isStatusOnly }"
+                    >
+                      <MentionText :text="getProgressInfo(item).text" />
+                    </div>
+                  </div>
+                  <span v-else class="text-faint cell-meta-sm">暂无推进记录</span>
+                </td>
                 <td class="mono cell-meta-sm">
                   {{ item.recurrence?.frequency === 'weekly' ? '每周' : '每月' }} · {{ nextTaskOccurrence(item) || '已结束' }}
                 </td>
-                <td>—</td>
                 <td class="mono">{{ getItemHoursDisplay(item.id).primaryText }}</td>
               </tr>
               <tr
@@ -1819,8 +2088,10 @@ function handleStatusChange(item: WorkItem, event: Event): void {
                 <td><span class="pill violet pill-square">周期会议</span></td>
                 <td class="cell-meta-sm">{{ entry.meeting.cancelledSeries ? '已结束' : '计划中' }}</td>
                 <td>{{ (entry.meeting.attendees ?? []).map((id) => store.getPerson(id).name).join('、') || '—' }}</td>
+                <td class="col-reminder text-faint">—</td>
+                <td class="col-progress text-faint">—</td>
                 <td class="mono cell-meta-sm">{{ entry.next ? `下次 ${entry.next.date}` : '暂无后续安排' }}</td>
-                <td>—</td><td>—</td>
+                <td>—</td>
               </tr>
             </template>
             <template v-if="displayedRows.length || singleMeetings.length">
@@ -1973,6 +2244,74 @@ function handleStatusChange(item: WorkItem, event: Event): void {
                       {{ getCoworkerSummary(row.item) }}
                     </div>
                   </td>
+                  <td
+                    class="col-reminder col-reminder-editable"
+                    :title="getReminderInfo(row.item).tooltip"
+                    @click.stop="openReminderEdit(row.item)"
+                  >
+                    <div v-if="getReminderInfo(row.item).hasReminder" class="reminder-cell-inner">
+                      <div class="reminder-head-line">
+                        <button
+                          type="button"
+                          class="reminder-done-btn"
+                          title="完成提醒待办"
+                          aria-label="完成提醒待办"
+                          @click.stop="openReminderComplete(row.item)"
+                        >
+                          <Check :size="10" />
+                        </button>
+                        <span
+                          class="pill pill-square mono reminder-date-pill"
+                          :class="getReminderInfo(row.item).tone"
+                        >
+                          {{ getReminderInfo(row.item).dateLabel }}
+                        </span>
+                      </div>
+                      <div
+                        class="reminder-text"
+                        :class="{ 'is-placeholder': !getReminderInfo(row.item).actionRaw }"
+                      >
+                        <MentionText :text="getReminderInfo(row.item).actionRaw || '待补充提醒事项'" />
+                      </div>
+                    </div>
+                    <button
+                      v-else
+                      type="button"
+                      class="reminder-add-btn"
+                      @click.stop="openReminderEdit(row.item)"
+                    >
+                      + 记提醒
+                    </button>
+                  </td>
+                  <td class="col-progress" :title="getProgressInfo(row.item).tooltip">
+                    <div
+                      v-if="getProgressInfo(row.item).latest || getProgressInfo(row.item).staleDays !== null"
+                      class="progress-cell-inner"
+                    >
+                      <div class="progress-meta-line">
+                        <span v-if="getProgressInfo(row.item).dateMmDd" class="mono progress-date">
+                          {{ getProgressInfo(row.item).dateMmDd }}
+                        </span>
+                        <span v-else class="progress-date text-faint">—</span>
+                        <span
+                          v-if="getProgressInfo(row.item).staleDays !== null"
+                          class="progress-stale-badge tabular"
+                          :class="getProgressInfo(row.item).staleClass"
+                        >
+                          {{ getProgressInfo(row.item).staleLabel }}
+                        </span>
+                      </div>
+                      <div
+                        v-if="getProgressInfo(row.item).latest"
+                        class="progress-text"
+                        :class="{ 'is-status-only': getProgressInfo(row.item).isStatusOnly }"
+                      >
+                        <MentionText :text="getProgressInfo(row.item).text" />
+                      </div>
+                      <div v-else class="progress-text is-status-only">暂无推进记录</div>
+                    </div>
+                    <span v-else class="text-faint cell-meta-sm">暂无推进</span>
+                  </td>
                   <td class="tabular mono cell-meta-col">
                     <div v-if="row.item.recurrence">
                       {{ row.item.recurrence.frequency === 'weekly' ? '每周' : '每月' }} · 从 {{ row.item.recurrence.startDate }} 开始
@@ -1984,25 +2323,6 @@ function handleStatusChange(item: WorkItem, event: Event): void {
                     >
                       {{ getDueDateDisplay(row.item.dueDate, isActiveItem(row.item)).text }}
                     </div>
-                    <div
-                      v-if="!row.item.recurrence && isStrictYmdStr(row.item.nextFollowUpAt)"
-                      class="row-subtext"
-                    >
-                      跟进 {{ row.item.nextFollowUpAt.slice(0, 10) }}
-                    </div>
-                  </td>
-                  <td class="tabular cell-stale-col">
-                    <span
-                      v-if="isActiveItem(row.item) && getStaleDays(row.item) !== null"
-                      :class="{
-                        'stale-danger': (getStaleDays(row.item) ?? 0) >= 14,
-                        'stale-warn': (getStaleDays(row.item) ?? 0) >= 5 && (getStaleDays(row.item) ?? 0) < 14,
-                        'stale-normal': (getStaleDays(row.item) ?? 0) < 5,
-                      }"
-                    >
-                      {{ getStaleDays(row.item) }} 天
-                    </span>
-                    <span v-else class="text-faint">—</span>
                   </td>
                   <td class="mono tabular cell-meta-col">
                     <div
@@ -2025,7 +2345,7 @@ function handleStatusChange(item: WorkItem, event: Event): void {
 
                 <!-- Inline Child Creation Row -->
                 <tr v-if="inlineParentId === row.item.id" class="inline-child-row" @click.stop>
-                  <td colspan="8" class="inline-child-cell">
+                  <td colspan="9" class="inline-child-cell">
                     <div
                       class="inline-child-form"
                       :style="{ paddingLeft: `${(row.depth + 1) * 18}px` }"
@@ -2108,12 +2428,22 @@ function handleStatusChange(item: WorkItem, event: Event): void {
                   {{ !(meeting.candidates ?? []).length ? '暂无行动项' : `${(meeting.candidates ?? []).filter(store.isMeetingCandidateUnresolved).length} 项未关闭` }}
                 </td>
                 <td>{{ (meeting.attendees ?? []).map((id) => store.getPerson(id).name).join('、') || '—' }}</td>
+                <td class="col-reminder text-faint">—</td>
+                <td
+                  class="col-progress"
+                  :title="meeting.summary ? displayMentionText(meeting.summary, store.people) : undefined"
+                >
+                  <div v-if="meeting.summary" class="progress-text">
+                    <MentionText :text="meeting.summary" />
+                  </div>
+                  <span v-else class="text-faint">—</span>
+                </td>
                 <td class="mono cell-meta-sm">{{ meeting.date }}</td>
-                <td>—</td><td>—</td>
+                <td>—</td>
               </tr>
             </template>
             <tr v-else-if="!recurringGroupCount">
-              <td colspan="8" class="empty-table-cell">
+              <td colspan="9" class="empty-table-cell">
                 当前筛选条件下暂无需求、任务或会议
               </td>
             </tr>
@@ -2128,6 +2458,129 @@ function handleStatusChange(item: WorkItem, event: Event): void {
       @close="recurringTaskModalOpen = false"
       @created="onRecurringCreated"
     />
+
+    <!-- Edit Reminder Modal -->
+    <div
+      v-if="reminderEditDraft"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="reminder-edit-title"
+      @keydown.esc.prevent="closeReminderEdit"
+    >
+      <form class="action-modal-card reminder-modal-card" @submit.prevent="saveReminderEdit">
+        <div class="reminder-modal-head">
+          <div>
+            <h3 id="reminder-edit-title">设置提醒待办</h3>
+            <p class="reminder-modal-subtitle">
+              <span class="mono">{{ reminderEditDraft.itemId }}</span> · {{ reminderEditDraft.itemTitle }}
+            </p>
+          </div>
+          <button type="button" class="icon-btn" aria-label="关闭提醒编辑" @click="closeReminderEdit">
+            <X :size="14" />
+          </button>
+        </div>
+
+        <p v-if="store.activeWorkspaceNamespace !== reminderEditDraft.workspaceNamespace" class="reminder-modal-warn">
+          工作区已切换，保存操作已禁用以免覆盖其他工作区数据。
+        </p>
+
+        <div class="field-group">
+          <label class="field-label" for="reminder-edit-date">提醒日期</label>
+          <input
+            id="reminder-edit-date"
+            v-model="reminderEditDraft.date"
+            type="date"
+            class="field-input mono tabular"
+          />
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="reminder-edit-action">提醒内容 / 下一步待办</label>
+          <MentionEditor
+            id="reminder-edit-action"
+            v-model="reminderEditDraft.action"
+            compact
+            rows="2"
+            class="field-textarea reminder-modal-editor"
+            placeholder="输入提醒事项（支持 @人名；Cmd/Ctrl+Enter 保存）..."
+            @keydown.meta.enter.prevent="saveReminderEdit"
+            @keydown.ctrl.enter.prevent="saveReminderEdit"
+          />
+        </div>
+
+        <div class="reminder-modal-actions">
+          <button
+            type="button"
+            class="btn-ghost btn-sm reminder-clear-btn"
+            :disabled="!reminderEditDraft.originalDate && !reminderEditDraft.originalAction && !reminderEditDraft.date && !reminderEditDraft.action"
+            @click="clearReminderEdit"
+          >
+            清空提醒
+          </button>
+          <div class="reminder-modal-actions-right">
+            <button type="button" class="btn-ghost btn-sm" @click="closeReminderEdit">取消</button>
+            <button type="submit" class="btn-primary btn-sm">保存提醒</button>
+          </div>
+        </div>
+      </form>
+    </div>
+
+    <!-- Complete Reminder Modal -->
+    <div
+      v-if="reminderCompleteDraft"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="reminder-complete-title"
+      @keydown.esc.prevent="closeReminderComplete"
+    >
+      <form class="action-modal-card reminder-modal-card" @submit.prevent="submitReminderComplete">
+        <div class="reminder-modal-head">
+          <div>
+            <h3 id="reminder-complete-title">完成提醒待办</h3>
+            <p class="reminder-modal-subtitle">
+              <span class="mono">{{ reminderCompleteDraft.itemId }}</span> · {{ reminderCompleteDraft.itemTitle }}
+              <span v-if="reminderCompleteDraft.nextFollowUpAt" class="mono">（原定 {{ reminderCompleteDraft.nextFollowUpAt }}）</span>
+            </p>
+          </div>
+          <button type="button" class="icon-btn" aria-label="关闭完成提醒确认" @click="closeReminderComplete">
+            <X :size="14" />
+          </button>
+        </div>
+
+        <p v-if="store.activeWorkspaceNamespace !== reminderCompleteDraft.workspaceNamespace" class="reminder-modal-warn">
+          工作区已切换，确认操作已禁用以免覆盖其他工作区数据。
+        </p>
+
+        <label class="reminder-complete-check">
+          <input v-model="reminderCompleteDraft.recordProgress" type="checkbox" />
+          <span>同时记入今日推进记录</span>
+        </label>
+
+        <div class="field-group">
+          <label class="field-label" for="reminder-complete-text">推进记录内容</label>
+          <MentionEditor
+            id="reminder-complete-text"
+            v-model="reminderCompleteDraft.progressText"
+            compact
+            rows="2"
+            class="field-textarea reminder-modal-editor"
+            :disabled="!reminderCompleteDraft.recordProgress"
+            placeholder="填写今日推进内容（支持 @人名）..."
+            @keydown.meta.enter.prevent="submitReminderComplete"
+            @keydown.ctrl.enter.prevent="submitReminderComplete"
+          />
+        </div>
+
+        <div class="reminder-modal-actions">
+          <div class="reminder-modal-actions-right">
+            <button type="button" class="btn-ghost btn-sm" @click="closeReminderComplete">取消</button>
+            <button type="submit" class="btn-primary btn-sm">确认完成</button>
+          </div>
+        </div>
+      </form>
+    </div>
   </div>
 </template>
 
@@ -2450,6 +2903,10 @@ function handleStatusChange(item: WorkItem, event: Event): void {
 }
 
 /* Table Columns & Hierarchy Cells */
+.dense-table {
+  min-width: 1120px;
+}
+
 .col-id {
   width: 78px;
   white-space: nowrap;
@@ -2462,6 +2919,228 @@ function handleStatusChange(item: WorkItem, event: Event): void {
 .col-status {
   white-space: nowrap;
   min-width: 108px;
+}
+
+.col-reminder,
+.col-progress {
+  white-space: normal;
+}
+
+.dense-table td.col-reminder,
+.dense-table td.col-progress {
+  padding-top: 5px;
+  padding-bottom: 5px;
+}
+
+.col-reminder {
+  min-width: 175px;
+  max-width: 210px;
+  width: 190px;
+  white-space: normal;
+}
+
+.col-reminder-editable {
+  cursor: pointer;
+}
+
+.col-progress {
+  min-width: 195px;
+  max-width: 235px;
+  width: 215px;
+  white-space: normal;
+}
+
+.reminder-cell-inner,
+.progress-cell-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  gap: 1px;
+  min-width: 0;
+}
+
+.reminder-head-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.reminder-done-btn {
+  width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-faint);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: border-color 0.12s, background-color 0.12s, color 0.12s;
+}
+
+.reminder-done-btn:hover,
+.reminder-done-btn:focus-visible {
+  border-color: var(--ok);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.reminder-date-pill {
+  font-size: 10.5px;
+  padding: 0 5px;
+  line-height: 1.45;
+}
+
+.reminder-text {
+  font-size: 11.5px;
+  line-height: 1.3;
+  line-height: 1.25;
+  color: var(--text-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.reminder-text.is-placeholder {
+  color: var(--text-muted);
+}
+
+.reminder-add-btn {
+  border: none;
+  background: transparent;
+  padding: 2px 5px;
+  border-radius: var(--radius-xs);
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--text-faint);
+  opacity: 0.65;
+  cursor: pointer;
+  transition: opacity 0.12s, color 0.12s, background-color 0.12s;
+}
+
+.dense-table tbody tr:hover .reminder-add-btn,
+.reminder-add-btn:hover,
+.reminder-add-btn:focus-visible {
+  opacity: 1;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.progress-meta-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  line-height: 1.3;
+}
+
+.progress-date {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.progress-stale-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.progress-text {
+  font-size: 11.5px;
+  line-height: 1.3;
+  line-height: 1.25;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.progress-text.is-status-only {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.reminder-modal-card {
+  width: min(440px, 92vw);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: visible;
+}
+
+.reminder-modal-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.reminder-modal-head h3 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 650;
+}
+
+.reminder-modal-subtitle {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.reminder-modal-warn {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--warn);
+  background: var(--warn-soft);
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+}
+
+.reminder-modal-editor {
+  min-height: 54px;
+  line-height: 1.4;
+  resize: vertical;
+}
+
+.reminder-complete-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.reminder-modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.reminder-modal-actions-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.reminder-clear-btn {
+  color: var(--danger);
 }
 
 .col-mention-status {

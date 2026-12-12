@@ -20,8 +20,10 @@ export { daysBetween } from '@core/week';
 import {
   getEffectiveLastMovedAt,
   getEffectiveStaleDays,
+  getLatestEffectiveActivity,
   isPlannedWorklog,
   isStrictYmd,
+  type LatestEffectiveActivity,
 } from '@core/itemActivity';
 import { sumActualProjectHours, hoursToPersonDays } from '@core/worklogTotals';
 import { applyWorkItemStatusTransition } from '@core/workItemStatus';
@@ -266,6 +268,13 @@ export const usePmBookStore = defineStore('pmbook', () => {
   function getItemStaleDays(item: WorkItem, asOfDate: string = currentDate.value): number | null {
     if (item.recurrence) return null;
     return getEffectiveStaleDays(item, asOfDate, worklogById.value);
+  }
+
+  function getItemLatestEffectiveActivity(
+    item: WorkItem,
+    asOfDate: string = currentDate.value
+  ): LatestEffectiveActivity | null {
+    return getLatestEffectiveActivity(item, asOfDate, worklogById.value);
   }
 
   const toasts = ref<ToastItem[]>([]);
@@ -6076,19 +6085,15 @@ export const usePmBookStore = defineStore('pmbook', () => {
     pushToast(`${item.id} 已终止并保留全部历史`, 'warn');
   }
 
-  function addWorkItemActivity(
-    itemId: string,
-    text: string,
+  function recordProgressActivity(
+    item: WorkItem,
+    cleanText: string,
     options?: { attachmentFileIds?: string[]; actor?: string; date?: string }
-  ): boolean {
-    if (!ensureWorkspaceWritable()) return false;
-    const item = workItems.value.find((w) => w.id === itemId);
-    const cleanText = text.trim();
-    const attachmentFileIds = (options?.attachmentFileIds ?? []).filter(Boolean);
-    if (!item || (!cleanText && attachmentFileIds.length === 0)) return false;
+  ): void {
     const actDate = options?.date && isStrictYmd(options.date) ? options.date.trim() : todayStr();
     const actActor = options?.actor?.trim() || getPerson('U-ME').name;
     const actId = createActivityId();
+    const attachmentFileIds = (options?.attachmentFileIds ?? []).filter(Boolean);
 
     if (attachmentFileIds.length > 0) {
       if (!Array.isArray(item.fileIds)) item.fileIds = [];
@@ -6097,7 +6102,7 @@ export const usePmBookStore = defineStore('pmbook', () => {
         const f = files.value.find((x) => x.id === fid);
         if (f) {
           if (!Array.isArray(f.linkedItems)) f.linkedItems = [];
-          if (!f.linkedItems.includes(itemId)) f.linkedItems.push(itemId);
+          if (!f.linkedItems.includes(item.id)) f.linkedItems.push(item.id);
           f.activityId = actId;
         }
       }
@@ -6125,6 +6130,20 @@ export const usePmBookStore = defineStore('pmbook', () => {
       ...(mentions.length > 0 ? { mentions } : {}),
     });
     markNonWorklogMove(item, actDate);
+  }
+
+  function addWorkItemActivity(
+    itemId: string,
+    text: string,
+    options?: { attachmentFileIds?: string[]; actor?: string; date?: string }
+  ): boolean {
+    if (!ensureWorkspaceWritable()) return false;
+    const item = workItems.value.find((w) => w.id === itemId);
+    const cleanText = text.trim();
+    const attachmentFileIds = (options?.attachmentFileIds ?? []).filter(Boolean);
+    if (!item || (!cleanText && attachmentFileIds.length === 0)) return false;
+
+    recordProgressActivity(item, cleanText, options);
     persist();
     pushToast('已追加推进记录', 'success');
     return true;
@@ -6132,6 +6151,24 @@ export const usePmBookStore = defineStore('pmbook', () => {
 
   function appendWorkItemProgress(itemId: string, text: string): void {
     addWorkItemActivity(itemId, text);
+  }
+
+  function completeWorkItemFollowUp(
+    itemId: string,
+    options?: { recordProgress?: boolean; progressText?: string }
+  ): boolean {
+    if (!ensureWorkspaceWritable()) return false;
+    const item = workItems.value.find((w) => w.id === itemId);
+    if (!item) return false;
+    const noteText = (options?.progressText ?? item.nextAction ?? '').trim();
+    item.nextFollowUpAt = '';
+    delete item.nextAction;
+    if (options?.recordProgress) {
+      recordProgressActivity(item, noteText || '已完成跟进待办');
+    }
+    persist();
+    pushToast(options?.recordProgress ? '已完成跟进提醒并记入今日推进' : '已完成跟进提醒', 'success');
+    return true;
   }
 
   function toggleWorkItemAction(itemId: string, actionId: string): void {
@@ -7566,7 +7603,10 @@ export const usePmBookStore = defineStore('pmbook', () => {
     if (patch.startDate !== undefined) item.startDate = patch.startDate;
     if (patch.endDate !== undefined) item.endDate = patch.endDate;
     if (patch.waitingOn !== undefined) item.waitingOn = patch.waitingOn.trim() || undefined;
-    if (patch.nextAction !== undefined) item.nextAction = patch.nextAction.trim() || undefined;
+    if (patch.nextAction !== undefined) {
+      item.nextAction = patch.nextAction.trim() || undefined;
+      if (item.nextAction) registerTemporaryMentions(item.nextAction);
+    }
     if (patch.reviewAt !== undefined) item.reviewAt = patch.reviewAt.trim() || undefined;
     // A deliberate change to the attribution replaces the frozen inheritance
     // boundary; moving the item or editing only its scope keeps it intact.
@@ -8130,6 +8170,7 @@ export const usePmBookStore = defineStore('pmbook', () => {
     refreshCurrentDate,
     getItemEffectiveLastMovedAt,
     getItemStaleDays,
+    getItemLatestEffectiveActivity,
     addContractTeam,
     removeContractTeam,
     addContractAttachment,
@@ -8175,6 +8216,7 @@ export const usePmBookStore = defineStore('pmbook', () => {
     confirmTerminateWorkItem,
     addWorkItemActivity,
     appendWorkItemProgress,
+    completeWorkItemFollowUp,
     toggleWorkItemAction,
     addSignal,
     updatePendingSignal,

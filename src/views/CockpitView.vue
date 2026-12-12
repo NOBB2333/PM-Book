@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { Clock, FolderPlus, Zap } from 'lucide-vue-next';
+import MentionText from '@/components/MentionText.vue';
 import { daysBetween, usePmBookStore } from '@/stores/pmbook';
-import { isPlannedWorklog } from '@core/itemActivity';
+import { displayMentionText } from '@/utils/mentions';
+import { isPlannedWorklog, resolveDisplayProgress } from '@core/itemActivity';
 import { isActiveWorkItem, workItemStatusLabel } from '@/utils/workItemDisplay';
 import { getWeekRange, isDateInWeek } from '@core/week';
 import type { Meeting, MeetingCandidate, Project, ProjectHealth, ProjectRole, SemanticTone, WorkItem } from '@/types/pmbook';
@@ -246,6 +248,44 @@ const attentionList = computed(() => {
     )
     .sort((a, b) => (getStaleDays(b) ?? -1) - (getStaleDays(a) ?? -1));
 });
+
+interface RadarHint {
+  kind: 'followup' | 'progress';
+  prefix: string;
+  text: string;
+  fullTitle: string;
+}
+
+function getRadarHint(w: WorkItem): RadarHint | null {
+  if (w.nextFollowUpAt && w.nextFollowUpAt <= today.value && w.nextAction?.trim()) {
+    const raw = w.nextAction.trim();
+    const prefix = `待办提醒（${w.nextFollowUpAt.slice(5)}）：`;
+    return {
+      kind: 'followup',
+      prefix,
+      text: raw,
+      fullTitle: `${prefix}${displayMentionText(raw, store.people)}`,
+    };
+  }
+  const latest = resolveDisplayProgress(store.getItemLatestEffectiveActivity(w, today.value), { allowStatusFallback: true });
+  if (latest) {
+    const prefix = `最近推进（${latest.date.slice(5)}）：`;
+    return {
+      kind: 'progress',
+      prefix,
+      text: latest.text,
+      fullTitle: `${prefix}${displayMentionText(latest.text, store.people)}`,
+    };
+  }
+  return null;
+}
+
+const visibleAttentionCards = computed(() =>
+  attentionList.value.slice(0, 7).map((item) => ({
+    item,
+    hint: getRadarHint(item),
+  }))
+);
 
 const meetingLeftovers = computed(() => getUnresolvedMeetingActions(store.activeTab.projectId));
 
@@ -757,7 +797,7 @@ function getMeetingElapsedDays(dateStr: string): number {
             <div class="panel-body">
               <template v-if="attentionList.length">
                 <div
-                  v-for="w in attentionList.slice(0, 7)"
+                  v-for="{ item: w, hint } in visibleAttentionCards"
                   :key="w.id"
                   class="radar-item"
                   @click="store.openInspector('item', w.id)"
@@ -768,6 +808,14 @@ function getMeetingElapsedDays(dateStr: string): number {
                       <span class="radar-item-title">
                         {{ w.title }}
                       </span>
+                    </div>
+                    <div
+                      v-if="hint"
+                      class="radar-hint-line"
+                      :class="{ 'is-followup': hint.kind === 'followup' }"
+                      :title="hint.fullTitle"
+                    >
+                      <span class="radar-hint-prefix">{{ hint.prefix }}</span><MentionText :text="hint.text" />
                     </div>
                     <div class="radar-meta">
                       <span class="pill" :class="w.recurrence ? 'slate' : pillTone(store.getStatusMeta(w.status).tone)">
@@ -1117,6 +1165,26 @@ function getMeetingElapsedDays(dateStr: string): number {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.radar-hint-line {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.radar-hint-prefix {
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.radar-hint-line.is-followup .radar-hint-prefix {
+  color: var(--warn);
+  font-weight: 600;
 }
 
 .radar-meta {

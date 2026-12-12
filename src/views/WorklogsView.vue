@@ -6,7 +6,7 @@ import MentionEditor from '@/components/MentionEditor.vue';
 import { displayMentionText } from '@/utils/mentions';
 import RecurringOccurrenceInput from '@/components/RecurringOccurrenceInput.vue';
 import { getWeekRange, isDateInWeek } from '@core/week';
-import { isPlannedWorklog } from '@core/itemActivity';
+import { isPlannedWorklog, resolveDisplayProgress, type DisplayProgressSummary } from '@core/itemActivity';
 import { meetingOccurrences, resolveMeetingWorklog } from '@core/meetingSchedule';
 import {
   findContractAndModule,
@@ -191,6 +191,36 @@ const workItemById = computed<Map<string, WorkItem>>(() => {
   for (const w of store.workItems) map.set(w.id, w);
   return map;
 });
+
+const selectedTargetItem = computed<WorkItem | null>(() =>
+  itemId.value ? workItemById.value.get(itemId.value) ?? null : null
+);
+
+const selectedTargetLatestActivity = computed(() =>
+  selectedTargetItem.value
+    ? resolveDisplayProgress(store.getItemLatestEffectiveActivity(selectedTargetItem.value, today.value), { allowStatusFallback: true })
+    : null
+);
+
+const editTargetItem = computed<WorkItem | null>(() =>
+  editItemId.value ? workItemById.value.get(editItemId.value) ?? null : null
+);
+
+const editTargetLatestActivity = computed(() =>
+  editTargetItem.value
+    ? resolveDisplayProgress(store.getItemLatestEffectiveActivity(editTargetItem.value, today.value), { allowStatusFallback: true })
+    : null
+);
+
+function formatTargetActivityHint(latest: DisplayProgressSummary): string {
+  return `最近推进（${latest.date.slice(5)}）：${displayMentionText(latest.text, store.people)}`;
+}
+
+function formatWorklogItemHover(item: WorkItem): string {
+  const latest = resolveDisplayProgress(store.getItemLatestEffectiveActivity(item, today.value), { allowStatusFallback: true });
+  if (!latest) return item.title;
+  return `${item.title}\n最新 ${latest.date.slice(5)}：${displayMentionText(latest.text, store.people)}`;
+}
 
 function formatWorkItemOptionLabel(w: WorkItem, includeStatus = false): string {
   const typeTag = w.recurrence ? '周期任务' : w.type === '需求' ? '需求' : '任务';
@@ -843,6 +873,14 @@ function removeWorklog(wl: Worklog): void {
           <button type="submit" class="btn-primary" :disabled="!canSubmit">
             {{ hoursInput.trim() ? '记入工时' : '保存工作记录' }}
           </button>
+          <div
+            v-if="selectedTargetItem && selectedTargetLatestActivity"
+            class="worklog-target-activity-hint"
+            :title="formatTargetActivityHint(selectedTargetLatestActivity)"
+          >
+            <span class="worklog-target-activity-label">最近推进（{{ selectedTargetLatestActivity.date.slice(5) }}）：</span>
+            <span>{{ displayMentionText(selectedTargetLatestActivity.text, store.people) }}</span>
+          </div>
           <details class="worklog-more">
             <summary>更多选项：项目、合同、类别与性质</summary>
             <div class="worklog-more-row">
@@ -1036,6 +1074,14 @@ function removeWorklog(wl: Worklog): void {
                       </select>
                       <input v-if="editMeetingId && store.meetings.find((meeting) => meeting.id === editMeetingId)?.recurrence" v-model="editMeetingOccurrenceDate" type="date" class="mini-input worklog-edit-ctrl worklog-edit-full" aria-label="编辑会议场次日期" />
                       <RecurringOccurrenceInput v-if="editRecurringItem" v-model="editRecurringOccurrenceDate" :item="editRecurringItem" :anchor-date="editDate" label="编辑工作期次" />
+                      <div
+                        v-if="editTargetItem && editTargetLatestActivity"
+                        class="worklog-target-activity-hint worklog-target-activity-hint--edit"
+                        :title="formatTargetActivityHint(editTargetLatestActivity)"
+                      >
+                        <span class="worklog-target-activity-label">最近推进（{{ editTargetLatestActivity.date.slice(5) }}）：</span>
+                        <span>{{ displayMentionText(editTargetLatestActivity.text, store.people) }}</span>
+                      </div>
                       <div class="worklog-edit-subrow">
                         <select
                           v-model="editModuleSelection"
@@ -1175,7 +1221,17 @@ function removeWorklog(wl: Worklog): void {
                         >
                           {{ wl.itemId }}
                         </span>
-                        <span v-else-if="wl.itemTitle" class="pill slate pill-square">
+                        <span
+                          v-if="wl.itemId && workItemById.get(wl.itemId)"
+                          class="worklog-item-title"
+                          :title="formatWorklogItemHover(workItemById.get(wl.itemId)!)"
+                        >
+                          {{ workItemById.get(wl.itemId)!.title }}
+                        </span>
+                        <span v-else-if="wl.itemId && wl.itemTitle" class="pill slate pill-square">
+                          {{ wl.itemTitle }}（已删除）
+                        </span>
+                        <span v-else-if="!wl.itemId && wl.itemTitle" class="pill slate pill-square">
                           {{ wl.itemTitle }}（已删除）
                         </span>
                         <template v-if="wl.meetingId || wl.meetingTitle">
@@ -1595,6 +1651,39 @@ function removeWorklog(wl: Worklog): void {
 .worklog-meta-note {
   font-size: 10.5px;
   color: var(--text-muted);
+}
+
+.worklog-item-title {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.worklog-target-activity-hint {
+  flex: 1 0 100%;
+  max-width: 100%;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.worklog-target-activity-hint--edit {
+  flex: 0 0 auto;
+  width: 100%;
+  font-size: 10.5px;
+}
+
+.worklog-target-activity-label {
+  font-weight: 550;
+  color: var(--text-secondary);
 }
 
 .pill-mini {

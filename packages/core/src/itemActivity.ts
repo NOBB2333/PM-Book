@@ -1,6 +1,22 @@
-import type { WorkItem, Worklog } from './types/pmbook.ts';
+import type { ActivityEntry, WorkItem, Worklog } from './types/pmbook.ts';
 
 const STRICT_YMD = /^\d{4}-\d{2}-\d{2}$/;
+
+export interface LatestEffectiveActivity {
+  date: string;
+  text: string;
+  kind: ActivityEntry['kind'];
+  actor: string;
+  isStatusOnly: boolean;
+  activity: ActivityEntry;
+  latestProgress?: {
+    date: string;
+    text: string;
+    kind: ActivityEntry['kind'];
+    actor: string;
+    activity: ActivityEntry;
+  };
+}
 
 export function isStrictYmd(val: unknown): val is string {
   return typeof val === 'string' && STRICT_YMD.test(val.trim());
@@ -87,6 +103,130 @@ export function getEffectiveLastMovedAt(
   if (candidates.length === 0) return '';
   candidates.sort();
   return candidates[candidates.length - 1];
+}
+
+export function isEffectiveActivity(
+  act: ActivityEntry | undefined,
+  asOfDate: string,
+  worklogById?: ReadonlyMap<string, Pick<Worklog, 'entryType' | 'date'>>
+): boolean {
+  if (!act || !isStrictYmd(act.date)) return false;
+  const cap = isStrictYmd(asOfDate) ? asOfDate.trim() : '';
+  if (cap && act.date.trim() > cap) return false;
+  if (act.worklogId && worklogById && isPlannedWorklog(worklogById.get(act.worklogId))) return false;
+  return true;
+}
+
+function activityPriorityRank(kind: ActivityEntry['kind']): number {
+  if (kind === 'progress') return 3;
+  if (kind === 'meeting') return 2;
+  if (kind === 'status' || kind === 'terminated') return 1;
+  return 0;
+}
+
+/**
+ * Returns the latest effective activity on or before `asOfDate`.
+ * Excludes future-dated activities and activities backed by planned/prefill worklogs.
+ * On the latest date, substantive `progress`/`meeting` entries take precedence over auto `status`/`created` entries.
+ */
+export function getLatestEffectiveActivity(
+  item: Pick<WorkItem, 'activities'>,
+  asOfDate: string,
+  worklogById?: ReadonlyMap<string, Pick<Worklog, 'entryType' | 'date'>>
+): LatestEffectiveActivity | null {
+  let best: ActivityEntry | null = null;
+  let bestDate = '';
+  let bestRank = -1;
+  let bestProgress: ActivityEntry | null = null;
+  let bestProgressDate = '';
+  let bestProgressRank = -1;
+
+  for (const act of item.activities ?? []) {
+    if (!isEffectiveActivity(act, asOfDate, worklogById)) continue;
+    const d = act.date.trim();
+    const rank = activityPriorityRank(act.kind);
+    if (!best || d > bestDate || (d === bestDate && rank > bestRank)) {
+      best = act;
+      bestDate = d;
+      bestRank = rank;
+    }
+    if ((act.kind === 'progress' || act.kind === 'meeting') && act.text?.trim()) {
+      if (!bestProgress || d > bestProgressDate || (d === bestProgressDate && rank > bestProgressRank)) {
+        bestProgress = act;
+        bestProgressDate = d;
+        bestProgressRank = rank;
+      }
+    }
+  }
+
+  if (!best) return null;
+  const isStatusOnly = best.kind !== 'progress' && best.kind !== 'meeting';
+  return {
+    date: bestDate,
+    text: best.text?.trim() || (best.kind === 'created' ? '创建事项' : ''),
+    kind: best.kind,
+    actor: best.actor ?? '',
+    isStatusOnly,
+    activity: best,
+    ...(isStatusOnly && bestProgress && bestProgress !== best
+      ? {
+          latestProgress: {
+            date: bestProgressDate,
+            text: bestProgress.text.trim(),
+            kind: bestProgress.kind,
+            actor: bestProgress.actor ?? '',
+            activity: bestProgress,
+          },
+        }
+      : {}),
+  };
+}
+
+export interface DisplayProgressSummary {
+  date: string;
+  text: string;
+  kind: ActivityEntry['kind'];
+  actor: string;
+  isStatusOnly: boolean;
+}
+
+/**
+ * Prefers the latest substantive progress/meeting entry when the newest activity
+ * is only an automatic status/created/terminated entry.
+ */
+export function resolveDisplayProgress(
+  latest: LatestEffectiveActivity | null | undefined,
+  options?: { allowStatusFallback?: boolean }
+): DisplayProgressSummary | null {
+  if (!latest) return null;
+  if (!latest.isStatusOnly) {
+    return {
+      date: latest.date,
+      text: latest.text,
+      kind: latest.kind,
+      actor: latest.actor,
+      isStatusOnly: false,
+    };
+  }
+  if (latest.latestProgress) {
+    return {
+      date: latest.latestProgress.date,
+      text: latest.latestProgress.text,
+      kind: latest.latestProgress.kind,
+      actor: latest.latestProgress.actor,
+      isStatusOnly: false,
+    };
+  }
+  if (options?.allowStatusFallback) {
+    return {
+      date: latest.date,
+      text: latest.text,
+      kind: latest.kind,
+      actor: latest.actor,
+      isStatusOnly: true,
+    };
+  }
+  return null;
 }
 
 export function diffYmdDays(fromYmd: string, toYmd: string): number | null {

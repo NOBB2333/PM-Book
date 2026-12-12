@@ -7,11 +7,12 @@ import RecurringOccurrenceInput from '@/components/RecurringOccurrenceInput.vue'
 import { Bell, CalendarClock, ChevronLeft, ChevronRight, Flag, Mic, Trash2 } from 'lucide-vue-next';
 import { usePmBookStore } from '@/stores/pmbook';
 import { formatLocalDate, parseLocalDate } from '@core/week';
-import { isPlannedWorklog } from '@core/itemActivity';
+import { isEffectiveActivity, isPlannedWorklog, resolveDisplayProgress, type DisplayProgressSummary } from '@core/itemActivity';
 import { isValidCalendarDate, meetingCalendarOccurrences, meetingOccurrences, resolveMeetingWorklog } from '@core/meetingSchedule';
 import { getRecurringTaskOccurrences } from '@core/recurringTasks';
 import { findContractAndModule, flattenHierarchyTree } from '@core/hierarchyRollup';
-import type { Meeting, WorkItem, Worklog } from '@/types/pmbook';
+import { displayMentionText } from '@/utils/mentions';
+import type { ActivityEntry, Meeting, WorkItem, Worklog } from '@/types/pmbook';
 
 type CalendarMode = 'day' | 'week' | 'month' | 'year';
 
@@ -436,10 +437,11 @@ const allSpanEvents = computed<CalendarSpanEvent[]>(() => {
     if (!matchesPersonForItem(w)) continue;
     if (!isYmd(w.nextFollowUpAt)) continue;
     const d = w.nextFollowUpAt.slice(0, 10);
+    const actionText = w.nextAction?.trim() ? displayMentionText(w.nextAction.trim(), store.people) : '';
     list.push({
       id: `FU-${w.id}-${d}`,
       kind: 'followup',
-      title: `跟进 · ${w.title}`,
+      title: actionText ? `跟进 · ${w.title}：${actionText}` : `跟进 · ${w.title}`,
       startDate: d,
       endDate: d,
       targetType: 'item',
@@ -711,6 +713,70 @@ const selectedDayMilestones = computed(() =>
         : ms.ownerId === personFilter.value)
   )
 );
+interface SelectedDayActivityEntry {
+  item: WorkItem;
+  activity: ActivityEntry;
+}
+
+const visiblePersonNames = computed<Set<string>>(
+  () => new Set(selectablePeople.value.map((p) => p.name).filter(Boolean))
+);
+
+const worklogById = computed<Map<string, Worklog>>(
+  () => new Map(store.worklogs.map((wl) => [wl.id, wl]))
+);
+
+const selectedDayActivities = computed<SelectedDayActivityEntry[]>(() => {
+  const d = selectedDate.value;
+  const targetPersonId = personFilter.value;
+  const targetPersonName = targetPersonId !== 'ALL'
+    ? (store.people.find((p) => p.id === targetPersonId)?.name ?? '')
+    : '';
+  const worklogsMap = worklogById.value;
+  const out: SelectedDayActivityEntry[] = [];
+
+  for (const w of store.workItems) {
+    if (!matchesProject(w.projectId, w.relatedProjectIds)) continue;
+    const itemMatchesPerson = matchesPersonForItem(w);
+    for (const act of w.activities ?? []) {
+      if (!act || act.worklogId) continue;
+      if (act.kind !== 'progress' && act.kind !== 'meeting') continue;
+      if (act.date?.slice(0, 10) !== d) continue;
+      if (!isEffectiveActivity(act, today.value, worklogsMap)) continue;
+
+      if (targetPersonId !== 'ALL') {
+        const actMatchesTarget =
+          itemMatchesPerson ||
+          Boolean(targetPersonName && act.actor === targetPersonName) ||
+          Boolean(act.mentions?.includes(targetPersonId));
+        if (!actMatchesTarget) continue;
+      } else if (!includeInactiveOrExternal.value) {
+        const actMatchesVisible =
+          itemMatchesPerson ||
+          Boolean(act.actor && visiblePersonNames.value.has(act.actor)) ||
+          Boolean(act.mentions?.some((uid) => visiblePersonIds.value.has(uid)));
+        if (!actMatchesVisible) continue;
+      }
+
+      out.push({ item: w, activity: act });
+    }
+  }
+  return out;
+});
+
+const latestActivityByItemId = computed(() => {
+  const map = new Map<string, DisplayProgressSummary | null>();
+  const resolveFor = (item: WorkItem) => {
+    if (map.has(item.id)) return;
+    const latest = store.getItemLatestEffectiveActivity(item, today.value);
+    map.set(item.id, resolveDisplayProgress(latest, { allowStatusFallback: !item.summary }));
+  };
+  for (const entry of selectedDayItems.value) resolveFor(entry.item);
+  for (const w of selectedDayDueItems.value) resolveFor(w);
+  for (const w of selectedDayFollowups.value) resolveFor(w);
+  return map;
+});
+
 const selectedDayHours = computed(() =>
   selectedDayWorklogs.value.filter((wl) => !isPlannedWorklog(wl)).reduce((s, wl) => s + (wl.hours ?? 0), 0)
 );
@@ -724,6 +790,7 @@ const selectedDayEmpty = computed(
     selectedDayFollowups.value.length === 0 &&
     selectedDayMilestones.value.length === 0 &&
     selectedDayMeetings.value.length === 0 &&
+    selectedDayActivities.value.length === 0 &&
     selectedDayWorklogs.value.length === 0
 );
 
@@ -1356,6 +1423,12 @@ function openYearDay(ymd: string): void {
                       {{ entry.item.id }} · {{ entry.startDate }} ~ {{ entry.endDate }}
                     </div>
                     <div v-if="entry.item.summary" class="followup-summary"><MentionText :text="entry.item.summary" /></div>
+                    <div
+                      v-if="latestActivityByItemId.get(entry.item.id)"
+                      class="followup-summary cal-latest-activity"
+                    >
+                      <span class="cal-activity-prefix">最新 {{ latestActivityByItemId.get(entry.item.id)!.date.slice(5) }}：</span><MentionText :text="latestActivityByItemId.get(entry.item.id)!.text" />
+                    </div>
                   </div>
                 </div>
                 <span class="pill slate cal-pill-compact">{{ entry.item.status }}</span>
@@ -1386,6 +1459,12 @@ function openYearDay(ymd: string): void {
                     <span class="mono cal-row-id">{{ w.id }}</span>
                     {{ w.title }}
                     <div v-if="w.summary" class="followup-summary"><MentionText :text="w.summary" /></div>
+                    <div
+                      v-if="latestActivityByItemId.get(w.id)"
+                      class="followup-summary cal-latest-activity"
+                    >
+                      <span class="cal-activity-prefix">最新 {{ latestActivityByItemId.get(w.id)!.date.slice(5) }}：</span><MentionText :text="latestActivityByItemId.get(w.id)!.text" />
+                    </div>
                   </div>
                 </div>
                 <span
@@ -1415,7 +1494,18 @@ function openYearDay(ymd: string): void {
                   <div class="cal-row-text">
                     <span class="mono cal-row-id">{{ w.id }}</span>
                     {{ w.title }}
-                    <div v-if="w.summary" class="followup-summary"><MentionText :text="w.summary" /></div>
+                    <div v-if="w.nextAction?.trim()" class="followup-summary cal-followup-action">
+                      <span class="cal-followup-prefix">提醒：</span><MentionText :text="w.nextAction" />
+                    </div>
+                    <template v-else>
+                      <div v-if="w.summary" class="followup-summary"><MentionText :text="w.summary" /></div>
+                      <div
+                        v-if="latestActivityByItemId.get(w.id)"
+                        class="followup-summary cal-latest-activity"
+                      >
+                        <span class="cal-activity-prefix">最新 {{ latestActivityByItemId.get(w.id)!.date.slice(5) }}：</span><MentionText :text="latestActivityByItemId.get(w.id)!.text" />
+                      </div>
+                    </template>
                   </div>
                 </div>
                 <span class="pill warn cal-pill-compact">跟进</span>
@@ -1461,7 +1551,33 @@ function openYearDay(ymd: string): void {
             </div>
           </div>
 
-          <!-- 5. Daily Worklogs List -->
+          <!-- 5. Non-worklog Item Progress Activities on Selected Day -->
+          <div v-if="selectedDayActivities.length > 0">
+            <div class="cal-section-label">
+              当日事项推进记录 ({{ selectedDayActivities.length }})
+            </div>
+            <div class="source-chip-list">
+              <div
+                v-for="entry in selectedDayActivities"
+                :key="`${entry.item.id}-${entry.activity.id}`"
+                class="source-row cal-clickable-row cal-activity-row"
+                @click="store.openInspector('item', entry.item.id)"
+              >
+                <div class="cal-activity-head">
+                  <div class="cal-activity-badges">
+                    <span class="item-ref-tag cal-ref-tag">{{ entry.item.id }}</span>
+                    <span class="cal-activity-item-title">{{ entry.item.title }}</span>
+                  </div>
+                  <span v-if="entry.activity.actor" class="cal-activity-actor">{{ entry.activity.actor }}</span>
+                </div>
+                <div class="cal-worklog-note">
+                  <MentionText :text="entry.activity.text" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 6. Daily Worklogs List -->
           <div v-if="selectedDayWorklogs.length > 0">
             <div class="cal-section-label">
               当日工时记录 ({{ selectedDayWorklogs.length }})
@@ -2403,5 +2519,57 @@ function openYearDay(ymd: string): void {
   overflow: hidden;
   line-height: 1.45;
   white-space: pre-wrap;
+}
+
+.cal-latest-activity,
+.cal-followup-action {
+  margin-top: 2px;
+  font-size: 11px;
+}
+
+.cal-activity-prefix {
+  font-weight: 550;
+  color: var(--text-secondary);
+}
+
+.cal-followup-prefix {
+  font-weight: 600;
+  color: var(--warn);
+}
+
+.cal-activity-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.cal-activity-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.cal-activity-badges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cal-activity-item-title {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cal-activity-actor {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
 }
 </style>
